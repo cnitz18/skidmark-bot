@@ -1,5 +1,5 @@
 const { Client, GatewayIntentBits } = require('discord.js');
-const { GoogleGenerativeAI } = require("@google/generative-ai");
+const { GoogleGenAI } = require("@google/genai");
 const DatabaseController = require('./DatabaseController');
 const { tools } = require('./GeminiFunctions');
 const { formatLapTime, preFormatRaceData } = require('../utils/formatters');
@@ -27,23 +27,20 @@ module.exports = (() => {
     _ = new WeakMap();
     class SkidmarkBot {
         constructor() {
-            const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
-            const model = genAI.getGenerativeModel({
-                model: MODEL_LIST[0],
-                systemInstruction: SYSTEM_INSTRUCTIONS,
-                tools: tools
-            });
+            const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
             let obj = {
                 botClient : new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }),
-                model,
-                genAI,
+                ai,
                 db: new DatabaseController(),
                 modelList: MODEL_LIST,
                 currentModelIndex: 0,
                 isInit : false
-            }
-            obj.aiChat = obj.model.startChat();
+            };
+            obj.aiChat = ai.chats.create({
+                model: MODEL_LIST[0],
+                config: { systemInstruction: SYSTEM_INSTRUCTIONS, tools: tools }
+            });
             _.set(this, obj);
         }
 
@@ -112,12 +109,10 @@ module.exports = (() => {
             priv.currentModelIndex = (priv.currentModelIndex + 1) % priv.modelList.length;
             const nextName = priv.modelList[priv.currentModelIndex];
             console.warn(`[Chorley] Model "${currentName}" unavailable, rotating to "${nextName}"`);
-            priv.model = priv.genAI.getGenerativeModel({
+            priv.aiChat = priv.ai.chats.create({
                 model: nextName,
-                systemInstruction: SYSTEM_INSTRUCTIONS,
-                tools: tools
+                config: { systemInstruction: SYSTEM_INSTRUCTIONS, tools: tools }
             });
-            priv.aiChat = priv.model.startChat();
         }
 
         async _sendWithFallback(prompt) {
@@ -126,7 +121,7 @@ module.exports = (() => {
             let attempts = 0;
             while (attempts < totalModels) {
                 try {
-                    return await priv.aiChat.sendMessage(prompt);
+                    return await priv.aiChat.sendMessage({ message: prompt });
                 } catch (err) {
                     if (this._isRetriableError(err) && attempts < totalModels - 1) {
                         attempts++;
@@ -144,7 +139,7 @@ module.exports = (() => {
          * @returns {Promise<string>} Final text response after processing any function calls
          */
         async processGeminiResponse(response) {
-            let functionCalls = response.functionCalls();
+            let functionCalls = response.functionCalls;
             let intermediateText = null;
             let loopCount = 0;
             const maxLoops = 10; // Safety limit
@@ -158,14 +153,10 @@ module.exports = (() => {
                 console.log(`--- Function call loop ${loopCount} ---`);
                 
                 // Capture any intermediate text (Gemini might say "Let me look that up...")
-                try {
-                    const text = response.text();
-                    console.log('Intermediate text:', text ? text.substring(0, 100) + '...' : '(empty)');
-                    if (text && text.trim()) {
-                        intermediateText = text.replace(/"/g, "");
-                    }
-                } catch (e) {
-                    console.log('No intermediate text (text() threw):', e.message);
+                const intermediateRaw = response.text;
+                console.log('Intermediate text:', intermediateRaw ? intermediateRaw.substring(0, 100) + '...' : '(empty)');
+                if (intermediateRaw && intermediateRaw.trim()) {
+                    intermediateText = intermediateRaw.replace(/"/g, "");
                 }
                 
                 console.log(`${functionCalls.length} function call(s) requested: ${functionCalls.map(fc => fc.name).join(", ")}`);
@@ -178,11 +169,9 @@ module.exports = (() => {
                         console.log(`  Result for ${functionCall.name}:`, JSON.stringify(result).substring(0, 100));
                         return {
                             functionResponse: {
+                                id: functionCall.id,
                                 name: functionCall.name,
-                                response: {
-                                    name: functionCall.name,
-                                    content: result
-                                }
+                                response: { output: result }
                             }
                         };
                     })
@@ -191,14 +180,12 @@ module.exports = (() => {
                 console.log(`  All ${functionResponses.length} functions completed, sending results back to Gemini`);
                 
                 // Send function results back to Gemini
-                let result;
                 try {
-                    result = await _.get(this).aiChat.sendMessage(functionResponses);
+                    response = await _.get(this).aiChat.sendMessage({ message: functionResponses });
                 } catch (funcErr) {
                     console.error('Failed to submit function results to model:', funcErr.message);
                     return { text: null, intermediateText, dataError: funcErr };
                 }
-                response = result.response;
                 
                 // Log the new response structure
                 const candidates = response.candidates || [];
@@ -214,7 +201,7 @@ module.exports = (() => {
                     }
                 }
                 
-                functionCalls = response.functionCalls();
+                functionCalls = response.functionCalls;
                 console.log('  Next round functionCalls:', functionCalls ? functionCalls.length : 0);
             }
             
@@ -223,20 +210,13 @@ module.exports = (() => {
             }
             
             // Get final text
-            let finalText = null;
-            try {
-                finalText = response.text();
-                console.log('Final text from response.text():', finalText ? finalText.substring(0, 100) + '...' : '(empty)');
-            } catch (e) {
-                console.log('response.text() threw:', e.message);
-            }
-            
-            // If text() failed, try extracting from candidates
+            let finalText = response.text || null;
+            console.log('Final text:', finalText ? finalText.substring(0, 100) + '...' : '(empty)');
+
+            // If text property was empty, try extracting from candidates directly
             if (!finalText || !finalText.trim()) {
                 const candidates = response.candidates || [];
                 console.log('Trying to extract text from candidates...');
-                console.log('Raw candidates:', JSON.stringify(candidates, null, 2));
-                
                 if (candidates[0]?.content?.parts) {
                     for (const part of candidates[0].content.parts) {
                         if (part.text) {
@@ -261,9 +241,9 @@ module.exports = (() => {
         async geminiGeneralChat(username,usermsg,channelId){
             try {
                 const chatChannel = _.get(this).botClient.channels.cache.get(channelId);
-                const result = await this._sendWithFallback(username + " >> " + usermsg);
+                const response = await this._sendWithFallback(username + " >> " + usermsg);
                 
-                const { text, intermediateText, dataError } = await this.processGeminiResponse(result.response);
+                const { text, intermediateText, dataError } = await this.processGeminiResponse(response);
 
                 if (dataError) {
                     console.error('Data pipeline error:', dataError.message);
@@ -389,8 +369,8 @@ module.exports = (() => {
                         + JSON.stringify(formattedLeagueData);
                 }
                 
-                const result = await this._sendWithFallback(prompt);
-                const { text } = await this.processGeminiResponse(result.response);
+                const response = await this._sendWithFallback(prompt);
+                const { text } = await this.processGeminiResponse(response);
                 
                 // Guard against empty responses
                 if (!text || text.trim() === '') {
@@ -422,9 +402,8 @@ module.exports = (() => {
 
                     + JSON.stringify(leagueData);
                 
-                const result = await _.get(this).aiChat.sendMessage(prompt);
-                const response = result.response;
-                const text = response.text();
+                const response = await _.get(this).aiChat.sendMessage({ message: prompt });
+                const text = response.text;
                 _.get(this).generalChat.send(text);
             }catch(err){
               this._errorHandler(err);
