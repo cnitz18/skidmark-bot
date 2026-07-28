@@ -105,6 +105,11 @@ module.exports = (() => {
                 msg.includes('service unavailable');
         }
 
+        _isFunctionRoleError(err) {
+            const msg = (err?.message || '').toLowerCase();
+            return msg.includes("role 'function' is not supported");
+        }
+
         _rotateToNextModel() {
             const priv = _.get(this);
             const currentName = priv.modelList[priv.currentModelIndex];
@@ -240,7 +245,7 @@ module.exports = (() => {
             return { text: finalText, intermediateText, dataError: null };
         }
 
-        async geminiGeneralChat(username,usermsg,channelId){
+        async geminiGeneralChat(username, usermsg, channelId, _attempt = 0) {
             try {
                 const chatChannel = _.get(this).botClient.channels.cache.get(channelId);
                 const response = await this._sendWithFallback(username + " >> " + usermsg);
@@ -248,7 +253,13 @@ module.exports = (() => {
                 const { text, intermediateText, dataError } = await this.processGeminiResponse(response);
 
                 if (dataError) {
-                    console.error('Data pipeline error:', dataError.message);
+                    const maxAttempts = _.get(this).modelList.length - 1;
+                    if ((this._isRetriableError(dataError) || this._isFunctionRoleError(dataError)) && _attempt < maxAttempts) {
+                        console.warn(`[Chorley] Pipeline error on attempt ${_attempt + 1}, rotating and retrying...`);
+                        this._rotateToNextModel();
+                        return this.geminiGeneralChat(username, usermsg, channelId, _attempt + 1);
+                    }
+                    console.error('Data pipeline error (all models exhausted):', dataError.message);
                     await chatChannel.send("My data pipeline's broken. Ask me again.");
                     return;
                 }
