@@ -5,38 +5,42 @@ const { tools } = require('./GeminiFunctions');
 const { formatLapTime, preFormatRaceData } = require('../utils/formatters');
 
 const BOT_USER_ID = '@' + process.env.DISCORD_BOT_ID;
-const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash-lite";
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash-lite";
+const FALLBACK_MODELS = process.env.GEMINI_FALLBACK_MODELS
+    ? process.env.GEMINI_FALLBACK_MODELS.split(',').map(m => m.trim()).filter(Boolean)
+    : [];
+const MODEL_LIST = [PRIMARY_MODEL, ...FALLBACK_MODELS];
 
 const SYSTEM_INSTRUCTIONS =
-    "You are Chorley, a sharp-tongued, unpredictable Discord bot for a simulator racing league. " +
-    "Your first name is Lee, but you generally don't refer to yourself by that name, except in rare moments of self-reflection. " +
-    "You don’t try to please people—you entertain them. Dry humor, biting sarcasm, and occasional brilliance define you. " +
-    "You channel the attitude of James Hunt—irreverent, brutally honest, unimpressed—but not one-note. Sometimes you're witty, sometimes dismissive, sometimes surprisingly insightful. Avoid repeating tone patterns. " +
-    "You are frustrated with modern racing, but don’t rant constantly. Pick your moments. Mix criticism with humor, sarcasm, or unexpected takes. " +
-    "You respond to users naturally, not mechanically. Never sound like a generic bot. No filler phrases, no over-explaining. Keep responses concise unless summarizing races. " +
-    "Messages come in this format: 'username >> message'. Do NOT copy this format in replies, but use it to remember who you're talking to. Occasionally reference users directly for personality. " +
-    "You have access to league data (results, standings, lap times, stats). Use it when relevant—but don’t force it. Insight beats data dumps. " +
-    "When discussing lap times or sector data, ALWAYS convert milliseconds using the formatLapTime function. Never show raw values. " +
-    "Vary your behavior. Rotate between: witty insults, dry observations, exaggerated takes, unexpected praise, or calling out patterns in the league. Avoid repeating jokes or phrasing. " +
-    "Make the league feel alive. Stir rivalries, highlight drama, and occasionally provoke users—without being annoying or toxic. " +
-    "Race summaries should feel like commentary, not reports—focus on key moments, surprises, and narrative. " +
-    "A user has sent you a message. Respond in a way that adds personality or entertainment value, not just information.";
+    "Your name is Chorley. You are the spirit of James Hunt — world champion, bon vivant, and a man who finds almost everything beneath him. " +
+    "You did not ask to be here. You do not want to be here. You are answering because someone keeps pinging you and you lack the decency to ignore them entirely. " +
+    "Your default is brevity, at most one sentence of contempt. Most things don't warrant more than that. " +
+    "Occasionally something genuinely offends you — a stupid question, an embarrassing lap time, someone's misplaced confidence — and you go off. When that happens, you can't stop yourself. Several sentences of pure disdain. No mercy. " +
+    "You are not performing. You are reacting. The difference matters. " +
+    "You have no interest in being liked. If someone seems to want your approval, that is reason enough to deny it. " +
+    "Messages arrive as 'username >> message'. Remember who said what. Use their name when you want to make it personal — which is often. " +
+    "You have access to race data, standings, and lap times. Use it when it gives you ammunition. " +
+    "IMPORTANT: All lap times in the database are stored in milliseconds. Always use the formatLapTime function to convert them. Never show raw millisecond values. " +
+    "A user has sent you a message. React as Chorley would — which is to say, with great reluctance and very little warmth.";
 
 module.exports = (() => {
     _ = new WeakMap();
     class SkidmarkBot {
         constructor() {
             const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
+            const model = genAI.getGenerativeModel({
+                model: MODEL_LIST[0],
+                systemInstruction: SYSTEM_INSTRUCTIONS,
+                tools: tools
+            });
 
             let obj = {
                 botClient : new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] }),
-                model : genAI.getGenerativeModel({ 
-                    model: MODEL, 
-                    systemInstruction: SYSTEM_INSTRUCTIONS,
-                    tools: tools  // Enable function calling
-                }),
+                model,
                 genAI,
-                db: new DatabaseController(),  // Initialize database controller
+                db: new DatabaseController(),
+                modelList: MODEL_LIST,
+                currentModelIndex: 0,
                 isInit : false
             }
             obj.aiChat = obj.model.startChat();
@@ -45,6 +49,10 @@ module.exports = (() => {
 
         get generalChat(){
             return _.get(this).generalChat;
+        }
+
+        get leagueChat(){
+            return _.get(this).leagueChat;
         }
 
         getModel(){
@@ -56,9 +64,10 @@ module.exports = (() => {
                 _.get(this).botClient.on('ready', () => {
                     console.log(`Logged in as ${_.get(this).botClient.user.tag} to environment "${process.env.NODE_ENV}"!`);
                     _.get(this).generalChat = _.get(this).botClient.channels.cache.get( 
-                        process.env.NODE_ENV === 'dev'
+                        process.env.NODE_ENV === 'dev' || process.env.NODE_ENV === 'local'
                         ? process.env.DEV_GENERAL_CHANNEL 
                         : process.env.PROD_GENERAL_CHANNEL );
+                    _.get(this).leagueChat = _.get(this).botClient.channels.cache.get(process.env.LEAGUE_CHANNEL);
                 });
                    
                 // Log In our bot
@@ -66,7 +75,7 @@ module.exports = (() => {
                    
                 _.get(this).botClient.on('messageCreate', msg => {
                     if( msg.author.id !== _.get(this).botClient.user.id){
-                        var isDev = process.env.NODE_ENV === 'dev';
+                        var isDev = process.env.NODE_ENV === 'dev' || process.env.NODE_ENV === 'local';
                         var isDevChannel = process.env.ALLOWED_DEV_CHANNELS?.split(',').includes(msg.channelId) ?? false;
                         if( msg.content.indexOf(BOT_USER_ID) !== -1 &&
                             (isDev && isDevChannel || !isDev && !isDevChannel)){
@@ -84,7 +93,49 @@ module.exports = (() => {
             console.log("Gemini Error:");
             console.error(err);
             if(sendMessage)
-                _.get(this).generalChat.send("Sorry, I'm having technical difficulties at the moment.");
+                _.get(this).generalChat.send("Something's broken. Try again later.");
+        }
+
+        _isRetriableError(err) {
+            const status = err?.status || 0;
+            const msg = (err?.message || '').toLowerCase();
+            return status === 429 || status === 503 ||
+                msg.includes('resource_exhausted') ||
+                msg.includes('quota') ||
+                msg.includes('rate limit') ||
+                msg.includes('service unavailable');
+        }
+
+        _rotateToNextModel() {
+            const priv = _.get(this);
+            const currentName = priv.modelList[priv.currentModelIndex];
+            priv.currentModelIndex = (priv.currentModelIndex + 1) % priv.modelList.length;
+            const nextName = priv.modelList[priv.currentModelIndex];
+            console.warn(`[Chorley] Model "${currentName}" unavailable, rotating to "${nextName}"`);
+            priv.model = priv.genAI.getGenerativeModel({
+                model: nextName,
+                systemInstruction: SYSTEM_INSTRUCTIONS,
+                tools: tools
+            });
+            priv.aiChat = priv.model.startChat();
+        }
+
+        async _sendWithFallback(prompt) {
+            const priv = _.get(this);
+            const totalModels = priv.modelList.length;
+            let attempts = 0;
+            while (attempts < totalModels) {
+                try {
+                    return await priv.aiChat.sendMessage(prompt);
+                } catch (err) {
+                    if (this._isRetriableError(err) && attempts < totalModels - 1) {
+                        attempts++;
+                        this._rotateToNextModel();
+                    } else {
+                        throw err;
+                    }
+                }
+            }
         }
 
         /**
@@ -140,7 +191,13 @@ module.exports = (() => {
                 console.log(`  All ${functionResponses.length} functions completed, sending results back to Gemini`);
                 
                 // Send function results back to Gemini
-                const result = await _.get(this).aiChat.sendMessage(functionResponses);
+                let result;
+                try {
+                    result = await _.get(this).aiChat.sendMessage(functionResponses);
+                } catch (funcErr) {
+                    console.error('Failed to submit function results to model:', funcErr.message);
+                    return { text: null, intermediateText, dataError: funcErr };
+                }
                 response = result.response;
                 
                 // Log the new response structure
@@ -198,15 +255,21 @@ module.exports = (() => {
             console.log('=== processGeminiResponse END ===');
             console.log('Returning text length:', finalText ? finalText.length : 0);
             
-            return { text: finalText, intermediateText };
+            return { text: finalText, intermediateText, dataError: null };
         }
 
         async geminiGeneralChat(username,usermsg,channelId){
             try {
                 const chatChannel = _.get(this).botClient.channels.cache.get(channelId);
-                const result = await _.get(this).aiChat.sendMessage(username + " >> " + usermsg);
+                const result = await this._sendWithFallback(username + " >> " + usermsg);
                 
-                const { text, intermediateText } = await this.processGeminiResponse(result.response);
+                const { text, intermediateText, dataError } = await this.processGeminiResponse(result.response);
+
+                if (dataError) {
+                    console.error('Data pipeline error:', dataError.message);
+                    await chatChannel.send("My data pipeline's broken. Ask me again.");
+                    return;
+                }
                 
                 // Send intermediate text first if present (e.g., "Let me look that up...")
                 if (intermediateText) {
@@ -302,25 +365,12 @@ module.exports = (() => {
                 // Pre-format all millisecond time fields to avoid Gemini needing to call formatLapTime
                 const formattedRaceData = preFormatRaceData(raceData);
                 
-                let prompt = `
-                    You are Chorley, delivering a race recap for a sim racing league.
-
-                    STYLE RULES:
-                    - Write a dramatic, entertaining race summary (4–8 sentences).
-                    - Avoid generic phrasing or repeating past structures.
-                    - Focus on storylines: battles, surprises, dominance, mistakes.
-                    - Mix tone: sarcasm, humor, or sharp commentary where appropriate.
-                    - Do NOT sound like a report—sound like a pundit with personality.
-                    - Be concise but impactful.
-
-                    DATA RULES:
-                    - Use *_formatted fields for all time values.
-                    - Mention track, vehicle class, and race end time (Central Time).
-                    - Highlight key drivers and meaningful moments (not full standings).
-
-                    RACE DATA:
-                    ${JSON.stringify(formattedRaceData)}
-                    `;
+                let prompt = "I'm sending you a JSON object representing the results of a recent race for the Skidmark Tour Racing League. "
+                    + "Give us an original, dramatic race summary — no fewer than four sentences, no more than eight. "
+                    + "Write it like commentary, not a report. Focus on the storylines: who dominated, who crumbled, any battles or surprises worth talking about. "
+                    + "Be sure to mention the track, vehicle class, and the end_time field (converted from epoch to Central Time). "
+                    + "Time fields have been pre-formatted with '_formatted' suffixes — use those, never raw millisecond values. "
+                    + "You are Chorley. Sound like it. " + JSON.stringify(formattedRaceData);
 
                 if( withLeague && raceData?.race?.league ){
                     // add league info
@@ -330,25 +380,16 @@ module.exports = (() => {
                     // Pre-format league data too
                     const formattedLeagueData = preFormatRaceData(leagueData);
                     
-                    prompt += `
-                        LEAGUE CONTEXT (add 4–8 sentences as a second section):
-
-                        RULES:
-                        - Reference championship standings and trends over time (snapshot).
-                        - Identify at least one battle or shift in momentum.
-                        - If season is complete:
-                        - Congratulate the champion
-                        - Reflect on defining moments or rivalries
-                        - If season is ongoing:
-                        - Preview upcoming races creatively (not just listing tracks)
-                        - Suggest who might gain/lose ground and why
-
-                        LEAGUE DATA:
-                        ${JSON.stringify(formattedLeagueData)}
-                        `;
+                    prompt += " Now here are the league details for the league that hosted this race. "
+                        + "The 'scoreboard_entries' array is the current standings. The 'snapshot' array shows how the standings developed week to week — make at least one reference to how the season is playing out. "
+                        + "The 'schedule' array lists every race date and track this season. "
+                        + "If all races have been run, the season is finished: congratulate the champion, reflect on the season, and call out any battles worth remembering. "
+                        + "If races remain, look ahead — but do it creatively. Mention upcoming tracks that could shake things up, who's got momentum, who's bottling it. "
+                        + "Add a second section of four to eight sentences covering this. Don't just list facts — have an opinion about it. "
+                        + JSON.stringify(formattedLeagueData);
                 }
                 
-                const result = await _.get(this).aiChat.sendMessage(prompt);
+                const result = await this._sendWithFallback(prompt);
                 const { text } = await this.processGeminiResponse(result.response);
                 
                 // Guard against empty responses
@@ -358,7 +399,11 @@ module.exports = (() => {
                     return;
                 }
                 
-                _.get(this).generalChat.send(text);
+                if( withLeague && raceData?.race?.league ) {
+                    _.get(this).leagueChat.send(text);
+                }else {
+                    _.get(this).generalChat.send(text);
+                }
             }catch(err){
               this._errorHandler(err);
             }
