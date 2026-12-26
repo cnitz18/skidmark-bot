@@ -103,6 +103,9 @@ module.exports = (() => {
                     }
                   })
                 
+                _.get(this).app.post('/racesummary/:game/:raceId', (req, res) => {
+                    this.handleRaceSummary(req, res, this);
+                })
                 _.get(this).app.post('/racesummary/:raceId', (req, res) => {
                     this.handleRaceSummary(req, res, this);
                 })
@@ -233,10 +236,14 @@ module.exports = (() => {
         }
 
         handleRaceSummary(request,response,ctx){
-            const withLeague = request.query['with-league'] === 'true'
-            console.log('handle race summary:',request.params,withLeague);
-            _.get(ctx).bot.sendRaceSummary(request.params.raceId,withLeague);
-            response.send('Done');
+            const withLeague = request.query['with-league'] === 'true';
+            const game = String(request.params.game || request.query.game || 'AMS2').toUpperCase();
+            if (!['AMS2', 'AC'].includes(game)) {
+                return response.status(400).json({ error: `Unsupported game: ${game}` });
+            }
+            console.log('handle race summary:', request.params, { game, withLeague });
+            _.get(ctx).bot.sendRaceSummary(request.params.raceId, withLeague, game);
+            return response.send('Done');
         }
 
         handleLeagueRecap(request,response,ctx){

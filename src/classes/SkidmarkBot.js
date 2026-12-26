@@ -350,10 +350,47 @@ module.exports = (() => {
             }
         }
 
-        async sendRaceSummary(raceId,withLeague=false){
+        static async getRaceSummaryData(raceId, game = 'AMS2') {
+            const normalizedGame = String(game || 'AMS2').toUpperCase();
+            const baseUrl = process.env.SKIDMARK_API;
+
+            if (normalizedGame === 'AC') {
+                const sessionResponse = await fetch(`${baseUrl}/api/ac-results/session/${raceId}/`);
+                if (!sessionResponse.ok) {
+                    throw new Error(`Failed to fetch Assetto Corsa session ${raceId}: ${sessionResponse.status}`);
+                }
+                const session = await sessionResponse.json();
+                if (session.game !== 'AC' || String(session.id) !== String(raceId)) {
+                    throw new Error(`AC recap endpoint returned the wrong session for ${raceId}`);
+                }
+                const stageEntries = await Promise.all(session.stages.map(async (stage) => {
+                    const resultsResponse = await fetch(`${baseUrl}/api/ac-results/stage-results/?stage_id=${stage.id}`);
+                    if (!resultsResponse.ok) {
+                        throw new Error(`Failed to fetch AC stage ${stage.id} results: ${resultsResponse.status}`);
+                    }
+                    return [String(stage.id), await resultsResponse.json()];
+                }));
+
+                return {
+                    game: 'AC',
+                    race: session,
+                    stages: Object.fromEntries(stageEntries),
+                    track_name: session.track_name,
+                    track_config: session.track_config,
+                    vehicle_class_name: session.car_model,
+                };
+            }
+
+            const raceResponse = await fetch(`${baseUrl}/api/batchupload/sms_stats_data/${raceId}/`);
+            if (!raceResponse.ok) {
+                throw new Error(`Failed to fetch AMS2 race ${raceId}: ${raceResponse.status}`);
+            }
+            return { ...await raceResponse.json(), game: 'AMS2' };
+        }
+
+        async sendRaceSummary(raceId, withLeague = false, game = 'AMS2') {
             try {
-                const raceDetails = await fetch(process.env.SKIDMARK_API + `/api/batchupload/sms_stats_data/${raceId}/`);
-                const raceData = await raceDetails.json();
+                const raceData = await SkidmarkBot.getRaceSummaryData(raceId, game);
                 
                 // Pre-format all millisecond time fields to avoid Gemini needing to call formatLapTime
                 const formattedRaceData = preFormatRaceData(raceData);
@@ -362,13 +399,15 @@ module.exports = (() => {
                     + "Write a race summary of four to eight sentences. You are Chorley — write it in character. "
                     + "That means: short punchy sentences, contempt for mediocrity, specific callouts of whoever drove badly and whoever actually showed up. "
                     + "If someone dominated, say so — and whether they deserved to. If someone fell apart, name them and explain why it's not surprising. "
-                    + "Mention the track, vehicle class, and finish time (end_time converted from epoch to Central Time). "
+                    + "Identify the game, track, vehicle or vehicle class, and race date. For AMS2, end_time is epoch seconds; for AC, session_date is an ISO timestamp. "
                     + "Time fields have been pre-formatted with '_formatted' suffixes — use those, never raw millisecond values. "
                     + JSON.stringify(formattedRaceData);
 
-                if( withLeague && raceData?.race?.league ){
-                    // add league info
-                    const leagueDetails = await fetch(process.env.SKIDMARK_API + `/leagues/get/stats/?id=${raceData?.race?.league}`);
+                if (withLeague && raceData?.race?.league) {
+                    const leagueDetails = await fetch(process.env.SKIDMARK_API + `/leagues/get/stats/?id=${raceData.race.league}`);
+                    if (!leagueDetails.ok) {
+                        throw new Error(`Failed to fetch league ${raceData.race.league}: ${leagueDetails.status}`);
+                    }
                     const leagueData = await leagueDetails.json();
                     
                     // Pre-format league data too

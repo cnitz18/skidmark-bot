@@ -73,7 +73,13 @@ const MS_TIME_FIELDS = [
     'BestLapTime',
     'LastLapTime',
     'AverageLapTime',
-    'fastest_lap_time'
+    'fastest_lap_time',
+    'best_lap_ms',
+    'total_time_ms',
+    'lap_time_ms',
+    'sector1_ms',
+    'sector2_ms',
+    'sector3_ms'
 ];
 
 /**
