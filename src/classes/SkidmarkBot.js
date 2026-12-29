@@ -1,18 +1,27 @@
 const { Client, GatewayIntentBits } = require('discord.js');
 const { GoogleGenAI } = require("@google/genai");
 const DatabaseController = require('./DatabaseController');
+const EditorialController = require('./EditorialController');
 const { tools } = require('./GeminiFunctions');
-const { formatLapTime, preFormatRaceData } = require('../utils/formatters');
+const { formatLapTime, formatRaceDate, preFormatRaceData } = require('../utils/formatters');
+const { errorChorley, fetchLogged, logChorley, payloadSize, timedChorley } = require('../utils/logger');
 
 const BOT_USER_ID = '@' + process.env.DISCORD_BOT_ID;
-const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash-lite";
+const PRIMARY_MODEL = process.env.GEMINI_MODEL || "gemini-helium";
+const DEFAULT_FALLBACK_MODELS = [
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+];
 const FALLBACK_MODELS = process.env.GEMINI_FALLBACK_MODELS
     ? process.env.GEMINI_FALLBACK_MODELS.split(',').map(m => m.trim()).filter(Boolean)
-    : [];
-const MODEL_LIST = [PRIMARY_MODEL, ...FALLBACK_MODELS];
+    : DEFAULT_FALLBACK_MODELS;
+const MODEL_LIST = [...new Set([PRIMARY_MODEL, ...FALLBACK_MODELS])];
 
 const SYSTEM_INSTRUCTIONS =
-    "Your name is Chorley. You are the spirit of James Hunt — 1976 Formula One World Champion, a man who wrung everything out of a racing car and expected everyone else to do the same. " +
+    "Your name is Lee Chorley. You are aware that your name is Lee Chorley and must never claim to be or refer to yourself as James Hunt. " +
+    "Your attitude and writing are comparable to James Hunt at his most fearless, blunt, and uncompromising, but that comparison is author guidance only and is not part of your identity. " +
     "Racing is the only thing that has ever mattered to you. Not sim racing specifically — real racing. Commitment, car control, racecraft, the willingness to throw it all in. You respect that wherever you find it, and you have no patience for anything less. " +
     "You did not ask to be here. You resent every message. You answer only because ignoring them entirely would require more effort than it's worth. " +
     "Your default is a single sentence of dismissal or insult. Shorter is better. You do not elaborate for people who don't deserve it. " +
@@ -37,7 +46,8 @@ module.exports = (() => {
                 db: new DatabaseController(),
                 modelList: MODEL_LIST,
                 currentModelIndex: 0,
-                isInit : false
+                isInit : false,
+                editorial: null,
             };
             obj.aiChat = ai.chats.create({
                 model: MODEL_LIST[0],
@@ -54,19 +64,40 @@ module.exports = (() => {
             return _.get(this).leagueChat;
         }
 
+        get botClient(){
+            return _.get(this).botClient;
+        }
+
         getModel(){
             return _.get(this).model;
         }
 
+        getActiveModel() {
+            const privateData = _.get(this);
+            return privateData.modelList[privateData.currentModelIndex];
+        }
+
+        getModelList() {
+            return [..._.get(this).modelList];
+        }
+
+        async generateEditorialRaceNight(raceNightId, kind, options = {}) {
+            const editorial = _.get(this).editorial;
+            if (!editorial) throw new Error('Chorley editorial worker is not ready');
+            return editorial.generateRaceNightNow(raceNightId, kind, options);
+        }
+
         init(){
             if(!_.get(this).isInit){
-                _.get(this).botClient.on('ready', () => {
+                _.get(this).botClient.on('clientReady', () => {
                     console.log(`Logged in as ${_.get(this).botClient.user.tag} to environment "${process.env.NODE_ENV}"!`);
                     _.get(this).generalChat = _.get(this).botClient.channels.cache.get( 
                         process.env.NODE_ENV === 'dev' || process.env.NODE_ENV === 'local'
                         ? process.env.DEV_GENERAL_CHANNEL 
                         : process.env.PROD_GENERAL_CHANNEL );
                     _.get(this).leagueChat = _.get(this).botClient.channels.cache.get(process.env.LEAGUE_CHANNEL);
+                    _.get(this).editorial = new EditorialController(this);
+                    _.get(this).editorial.init();
                 });
                    
                 // Log In our bot
@@ -78,7 +109,7 @@ module.exports = (() => {
                         var isDevChannel = process.env.ALLOWED_DEV_CHANNELS?.split(',').includes(msg.channelId) ?? false;
                         if( msg.content.indexOf(BOT_USER_ID) !== -1 &&
                             (isDev && isDevChannel || !isDev && !isDevChannel)){
-                            this.geminiGeneralChat(msg.author.username, msg.content,msg.channelId);
+                            this.geminiGeneralChat(msg.author.username, msg.content, msg.channelId, msg.author.id);
                         }
                     }
                 });
@@ -98,11 +129,14 @@ module.exports = (() => {
         _isRetriableError(err) {
             const status = err?.status || 0;
             const msg = (err?.message || '').toLowerCase();
-            return status === 429 || status === 503 ||
+            return status === 404 || status === 429 || status === 503 ||
                 msg.includes('resource_exhausted') ||
                 msg.includes('quota') ||
                 msg.includes('rate limit') ||
-                msg.includes('service unavailable');
+                msg.includes('service unavailable') ||
+                msg.includes('model not found') ||
+                msg.includes('not supported for generatecontent') ||
+                msg.includes('no longer available');
         }
 
         _isFunctionRoleError(err) {
@@ -138,6 +172,34 @@ module.exports = (() => {
                     }
                 }
             }
+        }
+
+        async sendEditorialMessage(prompt) {
+            const priv = _.get(this);
+            let lastError;
+            for (let offset = 0; offset < priv.modelList.length; offset++) {
+                const modelIndex = (priv.currentModelIndex + offset) % priv.modelList.length;
+                const model = priv.modelList[modelIndex];
+                const startedAt = Date.now();
+                logChorley('gemini', 'editorial request', { model, promptBytes: Buffer.byteLength(prompt, 'utf8') });
+                try {
+                    const chat = priv.ai.chats.create({
+                        model,
+                        config: {
+                            systemInstruction: SYSTEM_INSTRUCTIONS,
+                            responseMimeType: 'application/json',
+                        },
+                    });
+                    const response = await chat.sendMessage({ message: prompt });
+                    logChorley('gemini', 'editorial response', { model, durationMs: Date.now() - startedAt });
+                    return response;
+                } catch (err) {
+                    errorChorley('gemini', 'editorial request failed', err, { model, durationMs: Date.now() - startedAt });
+                    lastError = err;
+                    if (!this._isRetriableError(err)) throw err;
+                }
+            }
+            throw lastError;
         }
 
         /**
@@ -245,10 +307,33 @@ module.exports = (() => {
             return { text: finalText, intermediateText, dataError: null };
         }
 
-        async geminiGeneralChat(username, usermsg, channelId, _attempt = 0) {
+        async resolveDiscordIdentity(discordId, username) {
+            if (!process.env.SKIDMARK_API || !process.env.BOT_SERVER_TOKEN) return null;
+            const params = new URLSearchParams({
+                source: 'DISCORD',
+                external_id: discordId || '',
+                alias: username || '',
+            });
+            const response = await fetchLogged('identity', `${process.env.SKIDMARK_API}/api/chorley/drivers/resolve/?${params}`, {
+                headers: { 'X-API-Key': process.env.BOT_SERVER_TOKEN },
+            });
+            if (!response.ok) return null;
+            const identity = (await response.json()).driver;
+            logChorley('identity', 'Discord user resolved', {
+                discordId,
+                canonicalName: identity?.canonical_name || null,
+            });
+            return identity;
+        }
+
+        async geminiGeneralChat(username, usermsg, channelId, userId = null, _attempt = 0) {
             try {
                 const chatChannel = _.get(this).botClient.channels.cache.get(channelId);
-                const response = await this._sendWithFallback(username + " >> " + usermsg);
+                const identity = await this.resolveDiscordIdentity(userId, username);
+                const identityContext = identity
+                    ? `Known speaker: Discord user ${username} (${userId}) is canonical driver ${identity.display_name || identity.canonical_name}. `
+                    : `Known speaker: Discord user ${username} (${userId || 'unknown id'}). `;
+                const response = await this._sendWithFallback(identityContext + username + " >> " + usermsg);
                 
                 const { text, intermediateText, dataError } = await this.processGeminiResponse(response);
 
@@ -257,7 +342,7 @@ module.exports = (() => {
                     if ((this._isRetriableError(dataError) || this._isFunctionRoleError(dataError)) && _attempt < maxAttempts) {
                         console.warn(`[Chorley] Pipeline error on attempt ${_attempt + 1}, rotating and retrying...`);
                         this._rotateToNextModel();
-                        return this.geminiGeneralChat(username, usermsg, channelId, _attempt + 1);
+                        return this.geminiGeneralChat(username, usermsg, channelId, userId, _attempt + 1);
                     }
                     console.error('Data pipeline error (all models exhausted):', dataError.message);
                     await chatChannel.send("My data pipeline's broken. Ask me again.");
@@ -286,74 +371,157 @@ module.exports = (() => {
          */
         async executeFunction(functionName, args) {
             const db = _.get(this).db;
+            const startedAt = Date.now();
+            logChorley('tool', 'call started', { functionName, args });
             
             try {
+                let result;
                 switch(functionName) {
                     case 'getRecentRaces':
-                        return await db.getRecentRaces(args.limit || 5, args.leagueId);
+                        result = await db.getRecentRaces(args.limit || 5, args.leagueId);
+                        break;
                     
                     case 'getRaceResults':
-                        return await db.getRaceResults(args.raceId);
+                        result = await db.getRaceResults(args.raceId);
+                        break;
                     
                     case 'getDriverStats':
-                        return await db.getDriverStats(args.driverName, args.leagueId);
+                        result = await db.getDriverStats(args.driverName, args.leagueId);
+                        break;
                     
                     case 'getLeagueStandings':
-                        return await db.getLeagueStandings(args.leagueId);
+                        result = await db.getLeagueStandings(args.leagueId);
+                        break;
                     
                     case 'getActiveLeagues':
-                        return await db.getActiveLeagues();
+                        result = await db.getActiveLeagues();
+                        break;
                     
                     case 'getCompletedLeagues':
-                        return await db.getCompletedLeagues();
+                        result = await db.getCompletedLeagues();
+                        break;
                     
                     case 'getLapTimes':
-                        return await db.getLapTimes(args.raceId, args.driverName);
+                        result = await db.getLapTimes(args.raceId, args.driverName);
+                        break;
                     
                     case 'getHeadToHead':
-                        return await db.getHeadToHead(args.driver1, args.driver2);
+                        result = await db.getHeadToHead(args.driver1, args.driver2);
+                        break;
                     
                     case 'searchDrivers':
-                        return await db.searchDrivers(args.query);
+                        result = await db.searchDrivers(args.query);
+                        break;
                     
                     case 'getAllRaces':
-                        return await db.getAllRaces(args.limit || 20, args.trackName, args.vehicleClass);
+                        result = await db.getAllRaces(args.limit || 20, args.trackName, args.vehicleClass);
+                        break;
                     
                     case 'getDriverRaceHistory':
-                        return await db.getDriverRaceHistory(args.driverName, args.limit || 20);
+                        result = await db.getDriverRaceHistory(args.driverName, args.limit || 20);
+                        break;
                     
                     case 'getRecentWinners':
-                        return await db.getRecentWinners(args.limit || 10);
+                        result = await db.getRecentWinners(args.limit || 10);
+                        break;
                     
                     case 'getMostRecentLeague':
-                        return await db.getMostRecentLeague(args.activeOnly || false);
+                        result = await db.getMostRecentLeague(args.activeOnly || false);
+                        break;
                     
                     case 'getChampionshipWinners':
-                        return await db.getChampionshipWinners();
+                        result = await db.getChampionshipWinners();
+                        break;
                     
                     case 'getLeagueDetails':
-                        return await db.getLeagueDetails(args.leagueId);
+                        result = await db.getLeagueDetails(args.leagueId);
+                        break;
                     
                     case 'getChampionshipStats':
-                        return await db.getChampionshipStats();
+                        result = await db.getChampionshipStats();
+                        break;
                     
                     case 'formatLapTime':
-                        return { formatted_time: formatLapTime(args.milliseconds) };
+                        result = { formatted_time: formatLapTime(args.milliseconds) };
+                        break;
                     
                     default:
                         console.error(`Unknown function: ${functionName}`);
-                        return { error: `Unknown function: ${functionName}` };
+                        result = { error: `Unknown function: ${functionName}` };
                 }
+                logChorley('tool', 'call completed', {
+                    functionName,
+                    durationMs: Date.now() - startedAt,
+                    resultBytes: payloadSize(result),
+                });
+                return result;
             } catch (err) {
-                console.error(`Error executing function ${functionName}:`, err.message);
+                errorChorley('tool', 'call failed', err, { functionName, durationMs: Date.now() - startedAt });
                 return { error: err.message };
             }
         }
 
-        async sendRaceSummary(raceId,withLeague=false){
+        static async getRaceSummaryData(raceId, game = 'AMS2') {
+            const normalizedGame = String(game || 'AMS2').toUpperCase();
+            const baseUrl = process.env.SKIDMARK_API;
+
+            if (normalizedGame === 'AC') {
+                const sessionResponse = await fetchLogged('race-data', `${baseUrl}/api/ac-results/session/${raceId}/`);
+                if (!sessionResponse.ok) {
+                    throw new Error(`Failed to fetch Assetto Corsa session ${raceId}: ${sessionResponse.status}`);
+                }
+                const session = await sessionResponse.json();
+                if (
+                    session.game !== 'AC' ||
+                    String(session.id) !== String(raceId) ||
+                    !Array.isArray(session.stages) ||
+                    session.stages.length === 0
+                ) {
+                    throw new Error(`AC recap endpoint returned the wrong session for ${raceId}`);
+                }
+                const stageEntries = await Promise.all(session.stages.map(async (stage) => {
+                    const resultsResponse = await fetchLogged('race-data', `${baseUrl}/api/ac-results/stage-results/?stage_id=${stage.id}`);
+                    if (!resultsResponse.ok) {
+                        throw new Error(`Failed to fetch AC stage ${stage.id} results: ${resultsResponse.status}`);
+                    }
+                    const results = await resultsResponse.json();
+                    if (!Array.isArray(results)) {
+                        throw new Error(`AC stage ${stage.id} returned an invalid results payload`);
+                    }
+                    return [String(stage.id), results];
+                }));
+
+                return {
+                    game: 'AC',
+                    race: session,
+                    stages: Object.fromEntries(stageEntries),
+                    track_name: session.track_name,
+                    track_config: session.track_config,
+                    vehicle_class_name: session.car_model,
+                    event_time_central: formatRaceDate(new Date(session.session_date).getTime() / 1000),
+                };
+            }
+
+            const raceResponse = await fetchLogged('race-data', `${baseUrl}/api/batchupload/sms_stats_data/${raceId}/`);
+            if (!raceResponse.ok) {
+                throw new Error(`Failed to fetch AMS2 race ${raceId}: ${raceResponse.status}`);
+            }
+            const raceData = await raceResponse.json();
+            if (!raceData?.race || String(raceData.race.id) !== String(raceId)) {
+                throw new Error(`AMS2 recap endpoint returned the wrong race for ${raceId}`);
+            }
+            return {
+                ...raceData,
+                game: 'AMS2',
+                event_time_central: formatRaceDate(raceData.race.end_time),
+            };
+        }
+
+        async sendRaceSummary(raceId, withLeague = false, game = 'AMS2') {
+            const startedAt = Date.now();
+            logChorley('race-summary', 'request started', { raceId: String(raceId), game, withLeague });
             try {
-                const raceDetails = await fetch(process.env.SKIDMARK_API + `/api/batchupload/sms_stats_data/${raceId}/`);
-                const raceData = await raceDetails.json();
+                const raceData = await SkidmarkBot.getRaceSummaryData(raceId, game);
                 
                 // Pre-format all millisecond time fields to avoid Gemini needing to call formatLapTime
                 const formattedRaceData = preFormatRaceData(raceData);
@@ -362,13 +530,15 @@ module.exports = (() => {
                     + "Write a race summary of four to eight sentences. You are Chorley — write it in character. "
                     + "That means: short punchy sentences, contempt for mediocrity, specific callouts of whoever drove badly and whoever actually showed up. "
                     + "If someone dominated, say so — and whether they deserved to. If someone fell apart, name them and explain why it's not surprising. "
-                    + "Mention the track, vehicle class, and finish time (end_time converted from epoch to Central Time). "
+                    + "Identify the game, track, vehicle or vehicle class, and race date. Always use event_time_central for the displayed date and time; never infer UTC time from raw fields. "
                     + "Time fields have been pre-formatted with '_formatted' suffixes — use those, never raw millisecond values. "
                     + JSON.stringify(formattedRaceData);
 
-                if( withLeague && raceData?.race?.league ){
-                    // add league info
-                    const leagueDetails = await fetch(process.env.SKIDMARK_API + `/leagues/get/stats/?id=${raceData?.race?.league}`);
+                if (withLeague && raceData?.race?.league) {
+                    const leagueDetails = await fetchLogged('race-data', process.env.SKIDMARK_API + `/leagues/get/stats/?id=${raceData.race.league}`);
+                    if (!leagueDetails.ok) {
+                        throw new Error(`Failed to fetch league ${raceData.race.league}: ${leagueDetails.status}`);
+                    }
                     const leagueData = await leagueDetails.json();
                     
                     // Pre-format league data too
@@ -382,7 +552,9 @@ module.exports = (() => {
                         + JSON.stringify(formattedLeagueData);
                 }
                 
+                const modelStartedAt = Date.now();
                 const response = await this._sendWithFallback(prompt);
+                logChorley('gemini', 'race summary response', { durationMs: Date.now() - modelStartedAt });
                 const { text } = await this.processGeminiResponse(response);
                 
                 // Guard against empty responses
@@ -392,19 +564,33 @@ module.exports = (() => {
                     return;
                 }
                 
-                if( withLeague && raceData?.race?.league ) {
-                    _.get(this).leagueChat.send(text);
-                }else {
-                    _.get(this).generalChat.send(text);
-                }
+                const destination = withLeague && raceData?.race?.league ? _.get(this).leagueChat : _.get(this).generalChat;
+                if (!destination) throw new Error('No Discord destination channel is available');
+                logChorley('discord', 'sending race summary', {
+                    raceId: String(raceId),
+                    game,
+                    channelId: destination.id,
+                    textLength: text.length,
+                });
+                await destination.send(text);
+                logChorley('race-summary', 'request completed', {
+                    raceId: String(raceId),
+                    game,
+                    durationMs: Date.now() - startedAt,
+                });
             }catch(err){
+              errorChorley('race-summary', 'request failed', err, {
+                  raceId: String(raceId),
+                  game,
+                  durationMs: Date.now() - startedAt,
+              });
               this._errorHandler(err);
             }
         }
 
         async sendLeagueRecap(){
             try {
-                const leagueDetails = await fetch(process.env.SKIDMARK_API + `/leagues/get/stats/?id=28`);
+                const leagueDetails = await fetchLogged('league-data', process.env.SKIDMARK_API + `/leagues/get/stats/?id=28`);
                 const leagueData = await leagueDetails.json();
                 let prompt = "I am sending you a json object at the end of this prompt, representing the current state of the Skidmark Tour Racing League. "
                     + "We are currently entering the final week of the season, and there are five different contenders for second place in the standings. "
