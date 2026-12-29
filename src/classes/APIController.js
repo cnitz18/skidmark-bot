@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const { errorChorley, logChorley } = require('../utils/logger');
 const PORT = process.env.NODE_ENV == 'production' || process.env.NODE_ENV == 'dev' ? 80 : 3001
 
 // Simple in-memory log buffer for console viewing
@@ -112,6 +113,9 @@ module.exports = (() => {
                 _.get(this).app.post('/leagueupdate',(req,res) =>  this.handleLeagueUpdate(req,res,this))
 
                 _.get(this).app.post('/leaguerecap', (req,res) => this.handleLeagueRecap(req,res,this))
+                _.get(this).app.post('/editorial/race-night/:raceNightId', (req, res) => {
+                    this.handleEditorialGenerate(req, res, this);
+                })
                   
                 _.get(this).app.post('/generalrotation', (req,res) => {
                     _.get(this).bot.chat.send("General message");
@@ -133,7 +137,8 @@ module.exports = (() => {
                 status: 'online',
                 uptime,
                 environment: process.env.NODE_ENV || 'development',
-                model: 'gemini-2.5-flash',
+                model: privateData.bot?.getActiveModel?.() || privateData.bot?.getModel?.() || 'unknown',
+                modelList: privateData.bot?.getModelList?.() || [],
                 discordConnected: privateData.bot?.generalChat ? true : false,
                 lastError: privateData.lastError
             });
@@ -235,9 +240,41 @@ module.exports = (() => {
             }
         }
 
+        async handleEditorialGenerate(request, response, ctx) {
+            const kind = String(request.query.kind || request.body?.kind || 'preview');
+            if (!['preview', 'recap'].includes(kind)) {
+                return response.status(400).json({ error: 'kind must be preview or recap' });
+            }
+            logChorley('api', 'editorial generation requested', {
+                raceNightId: request.params.raceNightId,
+                kind,
+            });
+            try {
+                const raceNight = await _.get(ctx).bot.generateEditorialRaceNight(request.params.raceNightId, kind, {
+                    feedback: request.body?.feedback || '',
+                    force: request.body?.force === true,
+                });
+                return response.json({ success: true, race_night: raceNight });
+            } catch (err) {
+                errorChorley('api', 'editorial generation failed', err, {
+                    raceNightId: request.params.raceNightId,
+                    kind,
+                });
+                _.get(ctx).lastError = { message: err.message, timestamp: new Date().toISOString() };
+                return response.status(500).json({ error: err.message });
+            }
+        }
+
         handleRaceSummary(request,response,ctx){
             const withLeague = request.query['with-league'] === 'true';
             const game = String(request.params.game || request.query.game || 'AMS2').toUpperCase();
+            logChorley('api', 'race summary requested', {
+                method: request.method,
+                path: request.originalUrl,
+                raceId: request.params.raceId,
+                game,
+                withLeague,
+            });
             if (!['AMS2', 'AC'].includes(game)) {
                 return response.status(400).json({ error: `Unsupported game: ${game}` });
             }
