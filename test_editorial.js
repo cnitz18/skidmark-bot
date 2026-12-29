@@ -153,7 +153,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
             id: 8,
             league: { name: 'Test League' },
             event_date: '2026-12-29',
-            preview: { body: 'Draft', revision: 4 },
+            preview: { body: 'Draft', draft_revision: 4 },
         }, 'preview'),
         /not in ALLOWED_DEV_CHANNELS/
     );

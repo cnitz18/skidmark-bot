@@ -362,7 +362,7 @@ module.exports = (() => {
             if (!approvalChannelId) throw new Error('CHORLEY_APPROVAL_CHANNEL is not configured');
             const channel = await _.get(this).client.channels.fetch(approvalChannelId);
             const draft = raceNight[kind];
-            const revision = draft?.revision;
+            const revision = draft?.revision ?? draft?.draft_revision;
             if (revision === undefined || revision === null) {
                 throw new Error(`${kind} draft is missing a revision`);
             }
