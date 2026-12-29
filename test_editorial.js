@@ -206,7 +206,10 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
 
     let decisionPayload;
     const interactionController = new EditorialController(draftBot);
-    interactionController.api = async (path, options) => {
+    interactionController.api = async (path, options = {}) => {
+        if (path.endsWith('/race-nights/8/')) {
+            return { race_night: { preview: { draft_revision: 4, approval_message_id: 'approval-message-1' } } };
+        }
         decisionPayload = JSON.parse(options.body);
         return { race_night: { preview: { status: 'sent' } } };
     };
@@ -217,7 +220,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
         user: { id: 'reviewer' },
         deferred: false,
         replied: false,
-        message: { edit: async () => {} },
+        message: { id: 'approval-message-1', edit: async () => {} },
         isModalSubmit: () => false,
         isButton: () => true,
         deferUpdate: async function () { this.deferred = true; },
@@ -225,7 +228,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
         reply: async function () { this.replied = true; },
     };
     await interactionController.handleInteraction(interaction);
-    assert.equal(decisionPayload.revision, '4');
+    assert.equal(decisionPayload.draft_revision, 4);
 
     let foreignApiCalled = false;
     interactionController.api = async () => { foreignApiCalled = true; };
@@ -258,7 +261,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
         user: { id: 'reviewer' },
         deferred: false,
         replied: false,
-        message: { edit: async () => {} },
+        message: { id: 'approval-message-1', edit: async () => {} },
         isModalSubmit: () => false,
         isButton: () => true,
         deferUpdate: async function () { this.deferred = true; },

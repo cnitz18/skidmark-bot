@@ -510,9 +510,19 @@ module.exports = (() => {
                     action,
                 });
                 await interaction.deferUpdate();
+                let approvalRevision = revision;
+                if (action === 'approve') {
+                    const current = await this.api(`/api/chorley/race-nights/${raceNightId}/`);
+                    const draft = current.race_night?.[kind];
+                    const storedMessageId = String(draft?.approval_message_id || '');
+                    if (storedMessageId && storedMessageId !== String(interaction.message.id)) {
+                        throw new Error('This approval card was replaced by a newer draft. Use the newest approval message.');
+                    }
+                    approvalRevision = Number(draft?.draft_revision ?? draft?.revision);
+                }
                 const result = await this.api(`/api/chorley/race-nights/${raceNightId}/decision/`, {
                     method: 'POST',
-                    body: JSON.stringify({ kind, action, revision }),
+                    body: JSON.stringify({ kind, action, draft_revision: approvalRevision }),
                 });
                 await interaction.message.edit({ components: [] });
 
