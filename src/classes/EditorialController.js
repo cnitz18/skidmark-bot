@@ -8,7 +8,7 @@ const {
     TextInputStyle,
 } = require('discord.js');
 const { preFormatRaceData } = require('../utils/formatters');
-const { errorChorley, fetchLogged, logChorley, timedChorley } = require('../utils/logger');
+const { errorChorley, fetchLogged, logChorley, timedChorley, warnChorley } = require('../utils/logger');
 
 const EDITORIAL_BRIEF =
     "You are Lee Chorley, not James Hunt. Your writing has the fearless, blunt, uncompromising attitude associated with James Hunt, " +
@@ -43,13 +43,46 @@ module.exports = (() => {
 
             const timezone = process.env.CHORLEY_POLL_TIMEZONE || 'America/Chicago';
             const hour = Number(process.env.CHORLEY_POLL_HOUR ?? 12);
-            logChorley('editorial', 'worker scheduled', { timezone, hour });
+            logChorley('editorial', 'worker scheduled', {
+                timezone,
+                hour,
+                approvalChannel: process.env.CHORLEY_APPROVAL_CHANNEL || null,
+                deliveryChannel: process.env.LEAGUE_CHANNEL || null,
+            });
             privateData.timer = setInterval(() => this.runScheduledPoll(timezone, hour), 60_000);
             privateData.timer.unref?.();
             setTimeout(() => {
                 logChorley('editorial', 'startup catch-up poll started');
                 this.poll();
             }, 5_000).unref?.();
+        }
+
+        getAllowedDevChannels() {
+            return (process.env.ALLOWED_DEV_CHANNELS || '')
+                .split(',')
+                .map((channelId) => channelId.trim())
+                .filter(Boolean);
+        }
+
+        isDevEnvironment() {
+            return process.env.NODE_ENV === 'local' || process.env.NODE_ENV === 'dev';
+        }
+
+        requireDevChannel(channelId, purpose) {
+            if (!this.isDevEnvironment()) return channelId;
+            if (!channelId || !this.getAllowedDevChannels().includes(String(channelId))) {
+                throw new Error(`${purpose} channel ${channelId || '(missing)'} is not in ALLOWED_DEV_CHANNELS`);
+            }
+            return channelId;
+        }
+
+        requireApprovalChannel(channelId) {
+            const configured = process.env.CHORLEY_APPROVAL_CHANNEL;
+            if (!configured) throw new Error('CHORLEY_APPROVAL_CHANNEL is not configured');
+            if (String(channelId) !== String(configured)) {
+                throw new Error(`Approval interaction channel ${channelId} does not match this bot's CHORLEY_APPROVAL_CHANNEL ${configured}`);
+            }
+            return channelId;
         }
 
         getCentralClock(timezone, date = new Date()) {
@@ -150,6 +183,7 @@ module.exports = (() => {
                     action,
                     feedback: options.feedback || '',
                     force: Boolean(options.force),
+                    ...(options.revision !== undefined ? { revision: options.revision } : {}),
                 }),
             });
             if (result.idempotent) {
@@ -172,6 +206,9 @@ module.exports = (() => {
                 logChorley('editorial', 'generation claim lost to another worker', { raceNightId: raceNight.id, kind });
                 return;
             }
+            if (!claim.generation_token) {
+                throw new Error('Chorley generation claim did not return a generation token');
+            }
 
             const draft = await timedChorley('editorial', 'draft generation', () => this.generateDraft(claim.race_night, kind), {
                 raceNightId: raceNight.id,
@@ -185,6 +222,7 @@ module.exports = (() => {
                     body: draft.body,
                     predictions: [],
                     story_focus: draft.story_focus || '',
+                    generation_token: claim.generation_token,
                 }),
             });
             await this.postApprovalMessage(saved.race_night, kind);
@@ -250,7 +288,10 @@ module.exports = (() => {
             const existingParagraphs = body.split(/\n\s*\n/).map((paragraph) => paragraph.trim()).filter(Boolean);
             if (existingParagraphs.length >= 2) return existingParagraphs.slice(0, 4).join('\n\n');
 
-            const sentences = body.replace(/\s+/g, ' ').trim().match(/[^.!?]+[.!?]+(?:[”']+)?|[^.!?]+$/g) || [body];
+            const normalized = body.replace(/\s+/g, ' ').trim();
+            const sentences = (normalized.match(/.+?(?:[.!?]+(?:[”']+)?(?=\s+|$)|$)/g) || [normalized])
+                .map((sentence) => sentence.trim())
+                .filter(Boolean);
             const grouped = [];
             for (let index = 0; index < sentences.length; index += 2) {
                 grouped.push(sentences.slice(index, index + 2).join(' ').trim());
@@ -314,32 +355,38 @@ module.exports = (() => {
         }
 
         async postApprovalMessage(raceNight, kind) {
-            const isLocal = process.env.NODE_ENV === 'local' || process.env.NODE_ENV === 'dev';
-            const approvalChannelId = process.env.CHORLEY_APPROVAL_CHANNEL || (isLocal ? process.env.DEV_GENERAL_CHANNEL : null);
+            const approvalChannelId = this.requireDevChannel(
+                process.env.CHORLEY_APPROVAL_CHANNEL || (this.isDevEnvironment() ? process.env.DEV_GENERAL_CHANNEL : null),
+                'Approval'
+            );
             if (!approvalChannelId) throw new Error('CHORLEY_APPROVAL_CHANNEL is not configured');
             const channel = await _.get(this).client.channels.fetch(approvalChannelId);
             const draft = raceNight[kind];
+            const revision = draft?.revision;
+            if (revision === undefined || revision === null) {
+                throw new Error(`${kind} draft is missing a revision`);
+            }
             const label = kind === 'preview' ? 'Race preview' : 'Race recap';
             const embed = new EmbedBuilder()
                 .setTitle(`${label}: ${raceNight.league.name}`)
                 .setDescription(draft.body.slice(0, 4096))
-                .setFooter({ text: `${raceNight.event_date} · Draft ${raceNight.id}` })
+                .setFooter({ text: `${raceNight.event_date} · Draft ${raceNight.id} · Revision ${revision}` })
                 .setColor(kind === 'preview' ? 0xf7a800 : 0x2fbf71);
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:approve`)
+                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:approve`)
                     .setLabel('Approve and send')
                     .setStyle(ButtonStyle.Success),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:refine`)
+                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:refine`)
                     .setLabel('Refine')
                     .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:regenerate`)
+                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:regenerate`)
                     .setLabel('Start over')
                     .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:skip`)
+                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:skip`)
                     .setLabel('Skip')
                     .setStyle(ButtonStyle.Danger)
             );
@@ -348,72 +395,120 @@ module.exports = (() => {
             logChorley('discord', 'approval draft posted', { raceNightId: raceNight.id, kind, messageId: message.id });
             await this.api(`/api/chorley/race-nights/${raceNight.id}/approval-message/`, {
                 method: 'POST',
-                body: JSON.stringify({ kind, message_id: message.id }),
+                body: JSON.stringify({ kind, message_id: message.id, revision }),
             });
         }
 
+        async respondToInteractionFailure(interaction, error) {
+            if (error?.code === 10062) {
+                warnChorley('discord', 'interaction expired or handled by another bot instance', {
+                    customId: interaction?.customId,
+                    userId: interaction?.user?.id,
+                });
+                return;
+            }
+            errorChorley('discord', 'editorial interaction failed', error, {
+                customId: interaction?.customId,
+                userId: interaction?.user?.id,
+            });
+            const message = { content: `Chorley could not process that draft: ${error.message}`, ephemeral: true };
+            try {
+                if (interaction.deferred && interaction.isModalSubmit?.()) {
+                    await interaction.editReply(message.content);
+                } else if (interaction.deferred || interaction.replied) {
+                    await interaction.followUp(message);
+                } else {
+                    await interaction.reply(message);
+                }
+            } catch (responseError) {
+                errorChorley('discord', 'interaction failure response failed', responseError, {
+                    customId: interaction?.customId,
+                });
+            }
+        }
+
         async handleInteraction(interaction) {
-            const allowedUsers = (process.env.CHORLEY_APPROVAL_USER_IDS || '')
-                .split(',').map((id) => id.trim()).filter(Boolean);
-            if (interaction.isModalSubmit() && interaction.customId.startsWith('chorley-refine:')) {
-                if (allowedUsers.length && !allowedUsers.includes(interaction.user.id)) {
-                    await interaction.reply({ content: 'You are not allowed to refine Chorley drafts.', ephemeral: true });
+            const interactionAgeMs = Date.now() - interaction.createdTimestamp;
+            if (interactionAgeMs > 2500) {
+                warnChorley('discord', 'interaction arrived too late to acknowledge', {
+                    customId: interaction.customId,
+                    userId: interaction.user?.id,
+                    ageMs: interactionAgeMs,
+                });
+                return;
+            }
+            try {
+                const isEditorialModal = interaction.isModalSubmit() && interaction.customId.startsWith('chorley-refine:');
+                const isEditorialButton = interaction.isButton() && interaction.customId.startsWith('chorley:');
+                if (isEditorialModal || isEditorialButton) {
+                    this.requireApprovalChannel(interaction.channelId);
+                    this.requireDevChannel(interaction.channelId, 'Approval interaction');
+                }
+                const allowedUsers = (process.env.CHORLEY_APPROVAL_USER_IDS || '')
+                    .split(',').map((id) => id.trim()).filter(Boolean);
+                if (isEditorialModal) {
+                    if (allowedUsers.length && !allowedUsers.includes(interaction.user.id)) {
+                        await interaction.reply({ content: 'You are not allowed to refine Chorley drafts.', ephemeral: true });
+                        return;
+                    }
+                    const [, kind, raceNightId, revision] = interaction.customId.split(':');
+                    const feedback = interaction.fields.getTextInputValue('chorley-feedback').trim();
+                    await interaction.deferReply({ ephemeral: true });
+                    await this.generateRaceNightNow(raceNightId, kind, { feedback, revision });
+                    await interaction.editReply('Feedback applied. A fresh draft is waiting for approval.');
                     return;
                 }
-                const [, kind, raceNightId] = interaction.customId.split(':');
-                const feedback = interaction.fields.getTextInputValue('chorley-feedback').trim();
-                await interaction.deferReply({ ephemeral: true });
-                await this.generateRaceNightNow(raceNightId, kind, { feedback });
-                await interaction.editReply('Feedback applied. A fresh draft is waiting for approval.');
-                return;
-            }
-            if (!interaction.isButton() || !interaction.customId.startsWith('chorley:')) return;
-            if (allowedUsers.length && !allowedUsers.includes(interaction.user.id)) {
-                await interaction.reply({ content: 'You are not allowed to approve Chorley drafts.', ephemeral: true });
-                return;
-            }
-
-            const [, kind, raceNightId, action] = interaction.customId.split(':');
-            if (!['preview', 'recap'].includes(kind) || !['approve', 'refine', 'regenerate', 'skip'].includes(action)) return;
-            if (action === 'refine') {
-                const modal = new ModalBuilder()
-                    .setCustomId(`chorley-refine:${kind}:${raceNightId}`)
-                    .setTitle(`Refine ${kind}`)
-                    .addComponents(new ActionRowBuilder().addComponents(
-                        new TextInputBuilder()
-                            .setCustomId('chorley-feedback')
-                            .setLabel('What should Chorley change?')
-                            .setStyle(TextInputStyle.Paragraph)
-                            .setPlaceholder('e.g. Make the opening more direct and focus on the title fight')
-                            .setRequired(true)
-                            .setMaxLength(1200)
-                    ));
-                await interaction.showModal(modal);
-                return;
-            }
-            logChorley('discord', 'approval interaction', {
-                userId: interaction.user.id,
-                raceNightId,
-                kind,
-                action,
-            });
-            await interaction.deferUpdate();
-            const result = await this.api(`/api/chorley/race-nights/${raceNightId}/decision/`, {
-                method: 'POST',
-                body: JSON.stringify({ kind, action }),
-            });
-            await interaction.message.edit({ components: [] });
-
-            if (action === 'approve') {
-                if (result.race_night[kind].status !== 'sent') {
-                    await this.deliverApproved(result.race_night, kind);
+                if (!isEditorialButton) return;
+                if (allowedUsers.length && !allowedUsers.includes(interaction.user.id)) {
+                    await interaction.reply({ content: 'You are not allowed to approve Chorley drafts.', ephemeral: true });
+                    return;
                 }
-                await interaction.followUp({ content: `${kind} approved.`, ephemeral: true });
-            } else if (action === 'regenerate') {
-                await interaction.followUp({ content: `${kind} queued for regeneration.`, ephemeral: true });
-                await this.generateAndRequestApproval(result.race_night, kind);
-            } else {
-                await interaction.followUp({ content: `${kind} skipped.`, ephemeral: true });
+
+                const [, kind, raceNightId, revision, action] = interaction.customId.split(':');
+                if (!['preview', 'recap'].includes(kind) || !['approve', 'refine', 'regenerate', 'skip'].includes(action)) return;
+                if (action === 'refine') {
+                    const modal = new ModalBuilder()
+                        .setCustomId(`chorley-refine:${kind}:${raceNightId}:${revision}`)
+                        .setTitle(`Refine ${kind}`)
+                        .addComponents(new ActionRowBuilder().addComponents(
+                            new TextInputBuilder()
+                                .setCustomId('chorley-feedback')
+                                .setLabel('What should Chorley change?')
+                                .setStyle(TextInputStyle.Paragraph)
+                                .setPlaceholder('e.g. Make the opening more direct and focus on the title fight')
+                                .setRequired(true)
+                                .setMaxLength(1200)
+                        ));
+                    await interaction.showModal(modal);
+                    return;
+                }
+                logChorley('discord', 'approval interaction', {
+                    userId: interaction.user.id,
+                    raceNightId,
+                    kind,
+                    revision,
+                    action,
+                });
+                await interaction.deferUpdate();
+                const result = await this.api(`/api/chorley/race-nights/${raceNightId}/decision/`, {
+                    method: 'POST',
+                    body: JSON.stringify({ kind, action, revision }),
+                });
+                await interaction.message.edit({ components: [] });
+
+                if (action === 'approve') {
+                    if (result.race_night[kind].status !== 'sent') {
+                        await this.deliverApproved(result.race_night, kind);
+                    }
+                    await interaction.followUp({ content: `${kind} approved.`, ephemeral: true });
+                } else if (action === 'regenerate') {
+                    await interaction.followUp({ content: `${kind} queued for regeneration.`, ephemeral: true });
+                    await this.generateAndRequestApproval(result.race_night, kind);
+                } else {
+                    await interaction.followUp({ content: `${kind} skipped.`, ephemeral: true });
+                }
+            } catch (error) {
+                await this.respondToInteractionFailure(interaction, error);
             }
         }
 
@@ -433,8 +528,13 @@ module.exports = (() => {
 
         async deliverApproved(raceNight, kind) {
             const { bot } = _.get(this);
-            const channel = bot.leagueChat || bot.generalChat;
-            if (!channel) throw new Error('No Discord delivery channel is available');
+            const deliveryChannelId = process.env.LEAGUE_CHANNEL;
+            if (!deliveryChannelId) {
+                throw new Error('LEAGUE_CHANNEL is not configured');
+            }
+            this.requireDevChannel(deliveryChannelId, 'Delivery');
+            const channel = await bot.botClient.channels.fetch(deliveryChannelId);
+            if (!channel) throw new Error(`LEAGUE_CHANNEL ${deliveryChannelId} was not found`);
             const body = raceNight[kind].body;
             if (!body) throw new Error(`${kind} was approved without a draft body`);
             let claim;
