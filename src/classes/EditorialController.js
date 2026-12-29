@@ -7,6 +7,7 @@ const {
     TextInputBuilder,
     TextInputStyle,
 } = require('discord.js');
+const { randomUUID } = require('crypto');
 const { preFormatRaceData } = require('../utils/formatters');
 const { errorChorley, fetchLogged, logChorley, timedChorley, warnChorley } = require('../utils/logger');
 
@@ -594,11 +595,12 @@ module.exports = (() => {
             if (!channel) throw new Error(`LEAGUE_CHANNEL ${deliveryChannelId} was not found`);
             const body = raceNight[kind].body;
             if (!body) throw new Error(`${kind} was approved without a draft body`);
+            const deliveryAttemptId = randomUUID();
             let claim;
             try {
                 claim = await this.api(`/api/chorley/race-nights/${raceNight.id}/delivery-claim/`, {
                     method: 'POST',
-                    body: JSON.stringify({ kind }),
+                    body: JSON.stringify({ kind, delivery_attempt_id: deliveryAttemptId }),
                 });
             } catch (error) {
                 if (error.message.includes('(409)')) return;
@@ -619,7 +621,11 @@ module.exports = (() => {
             }
             await this.api(`/api/chorley/race-nights/${raceNight.id}/sent/`, {
                 method: 'POST',
-                body: JSON.stringify({ kind, delivery_message_id: firstMessage.id }),
+                body: JSON.stringify({
+                    kind,
+                    delivery_attempt_id: deliveryAttemptId,
+                    delivery_message_id: firstMessage.id,
+                }),
             });
             logChorley('discord', 'approved content delivered', {
                 raceNightId: raceNight.id,

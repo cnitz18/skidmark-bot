@@ -196,9 +196,17 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
             return { id: `sent-${devDeliveryMessages.length}` };
         },
     });
-    draftController.api = async (path) => {
-        if (path.endsWith('/delivery-claim/')) return { claimed: true };
-        if (path.endsWith('/sent/')) return {};
+    let deliveryAttemptId;
+    draftController.api = async (path, options = {}) => {
+        if (path.endsWith('/delivery-claim/')) {
+            deliveryAttemptId = JSON.parse(options.body).delivery_attempt_id;
+            assert.match(deliveryAttemptId, /^[0-9a-f-]{36}$/i);
+            return { claimed: true };
+        }
+        if (path.endsWith('/sent/')) {
+            assert.equal(JSON.parse(options.body).delivery_attempt_id, deliveryAttemptId);
+            return {};
+        }
         throw new Error(`Unexpected API call: ${path}`);
     };
     await draftController.deliverApproved({ id: 8, preview: { body: 'Approved draft' } }, 'preview');
