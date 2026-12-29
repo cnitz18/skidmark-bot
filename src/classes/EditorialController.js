@@ -68,6 +68,12 @@ module.exports = (() => {
             return process.env.NODE_ENV === 'local' || process.env.NODE_ENV === 'dev';
         }
 
+        getEditorialOwner() {
+            return process.env.CHORLEY_EDITORIAL_OWNER || (
+                process.env.NODE_ENV === 'production' ? 'prod' : process.env.NODE_ENV === 'local' ? 'local' : 'dev'
+            );
+        }
+
         requireDevChannel(channelId, purpose) {
             if (!this.isDevEnvironment()) return channelId;
             if (!channelId || !this.getAllowedDevChannels().includes(String(channelId))) {
@@ -156,6 +162,7 @@ module.exports = (() => {
                             eventDate: item.race_night.event_date,
                         });
                         if (state.status === 'approved') {
+                            await this.clearApprovalButtons(item.race_night, item.kind);
                             await this.deliverApproved(item.race_night, item.kind);
                         } else if (state.status === 'pending') {
                             await this.generateAndRequestApproval(item.race_night, item.kind);
@@ -367,6 +374,7 @@ module.exports = (() => {
                 throw new Error(`${kind} draft is missing a revision`);
             }
             const label = kind === 'preview' ? 'Race preview' : 'Race recap';
+            const owner = this.getEditorialOwner();
             const embed = new EmbedBuilder()
                 .setTitle(`${label}: ${raceNight.league.name}`)
                 .setDescription(draft.body.slice(0, 4096))
@@ -374,19 +382,19 @@ module.exports = (() => {
                 .setColor(kind === 'preview' ? 0xf7a800 : 0x2fbf71);
             const row = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:approve`)
+                    .setCustomId(`chorley:${owner}:${kind}:${raceNight.id}:${revision}:approve`)
                     .setLabel('Approve and send')
                     .setStyle(ButtonStyle.Success),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:refine`)
+                    .setCustomId(`chorley:${owner}:${kind}:${raceNight.id}:${revision}:refine`)
                     .setLabel('Refine')
                     .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:regenerate`)
+                    .setCustomId(`chorley:${owner}:${kind}:${raceNight.id}:${revision}:regenerate`)
                     .setLabel('Start over')
                     .setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder()
-                    .setCustomId(`chorley:${kind}:${raceNight.id}:${revision}:skip`)
+                    .setCustomId(`chorley:${owner}:${kind}:${raceNight.id}:${revision}:skip`)
                     .setLabel('Skip')
                     .setStyle(ButtonStyle.Danger)
             );
@@ -437,9 +445,21 @@ module.exports = (() => {
                 });
                 return;
             }
+            const isEditorialModal = interaction.isModalSubmit() && interaction.customId.startsWith('chorley-refine:');
+            const isEditorialButton = interaction.isButton() && interaction.customId.startsWith('chorley:');
+            if (isEditorialModal || isEditorialButton) {
+                const parts = interaction.customId.split(':');
+                const owner = isEditorialModal ? parts[1] : parts[1];
+                if (owner !== this.getEditorialOwner()) {
+                    logChorley('discord', 'ignored interaction owned by another environment', {
+                        owner,
+                        currentOwner: this.getEditorialOwner(),
+                        customId: interaction.customId,
+                    });
+                    return;
+                }
+            }
             try {
-                const isEditorialModal = interaction.isModalSubmit() && interaction.customId.startsWith('chorley-refine:');
-                const isEditorialButton = interaction.isButton() && interaction.customId.startsWith('chorley:');
                 if (isEditorialModal || isEditorialButton) {
                     this.requireApprovalChannel(interaction.channelId);
                     this.requireDevChannel(interaction.channelId, 'Approval interaction');
@@ -451,7 +471,7 @@ module.exports = (() => {
                         await interaction.reply({ content: 'You are not allowed to refine Chorley drafts.', ephemeral: true });
                         return;
                     }
-                    const [, kind, raceNightId, revision] = interaction.customId.split(':');
+                    const [, , kind, raceNightId, revision] = interaction.customId.split(':');
                     const feedback = interaction.fields.getTextInputValue('chorley-feedback').trim();
                     await interaction.deferReply({ ephemeral: true });
                     await this.generateRaceNightNow(raceNightId, kind, { feedback, revision });
@@ -464,11 +484,11 @@ module.exports = (() => {
                     return;
                 }
 
-                const [, kind, raceNightId, revision, action] = interaction.customId.split(':');
+                const [, , kind, raceNightId, revision, action] = interaction.customId.split(':');
                 if (!['preview', 'recap'].includes(kind) || !['approve', 'refine', 'regenerate', 'skip'].includes(action)) return;
                 if (action === 'refine') {
                     const modal = new ModalBuilder()
-                        .setCustomId(`chorley-refine:${kind}:${raceNightId}:${revision}`)
+                        .setCustomId(`chorley-refine:${this.getEditorialOwner()}:${kind}:${raceNightId}:${revision}`)
                         .setTitle(`Refine ${kind}`)
                         .addComponents(new ActionRowBuilder().addComponents(
                             new TextInputBuilder()
@@ -524,6 +544,33 @@ module.exports = (() => {
             }
             if (remaining) chunks.push(remaining);
             return chunks;
+        }
+
+        async clearApprovalButtons(raceNight, kind) {
+            const draft = raceNight[kind];
+            const approvalChannelId = this.requireDevChannel(process.env.CHORLEY_APPROVAL_CHANNEL, 'Approval');
+            if (!approvalChannelId || !draft?.approval_message_id) return false;
+            const channel = await _.get(this).client.channels.fetch(approvalChannelId);
+            const message = await channel.messages.fetch(draft.approval_message_id);
+            await message.edit({ components: [] });
+            logChorley('discord', 'approval buttons cleared', {
+                raceNightId: raceNight.id,
+                kind,
+                messageId: message.id,
+            });
+            return true;
+        }
+
+        async syncRaceNightApproval(raceNightId, kind) {
+            const response = await this.api(`/api/chorley/race-nights/${raceNightId}/`);
+            const raceNight = response.race_night;
+            const draft = raceNight[kind];
+            if (!draft) throw new Error(`Unknown draft kind: ${kind}`);
+            await this.clearApprovalButtons(raceNight, kind);
+            if (draft.status === 'approved') {
+                await this.deliverApproved(raceNight, kind);
+            }
+            return raceNight;
         }
 
         async deliverApproved(raceNight, kind) {

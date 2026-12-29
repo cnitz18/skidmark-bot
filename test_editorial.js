@@ -142,11 +142,13 @@ class FakeBot {
         CHORLEY_APPROVAL_CHANNEL: process.env.CHORLEY_APPROVAL_CHANNEL,
         DEV_GENERAL_CHANNEL: process.env.DEV_GENERAL_CHANNEL,
         CHORLEY_APPROVAL_USER_IDS: process.env.CHORLEY_APPROVAL_USER_IDS,
+        CHORLEY_EDITORIAL_OWNER: process.env.CHORLEY_EDITORIAL_OWNER,
         LEAGUE_CHANNEL: process.env.LEAGUE_CHANNEL,
     };
     process.env.NODE_ENV = 'local';
     process.env.ALLOWED_DEV_CHANNELS = 'dev-channel';
 process.env.LEAGUE_CHANNEL = 'dev-channel';
+    process.env.CHORLEY_EDITORIAL_OWNER = 'local';
     process.env.CHORLEY_APPROVAL_CHANNEL = 'production-channel';
     await assert.rejects(
         () => draftController.postApprovalMessage({
@@ -165,7 +167,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
         preview: { body: 'Draft', revision: 4 },
     }, 'preview');
     const buttonIds = approvalPayload.components[0].toJSON().components.map((component) => component.custom_id);
-    assert.ok(buttonIds.every((customId) => customId.includes(':8:4:')));
+    assert.ok(buttonIds.every((customId) => customId.startsWith('chorley:local:preview:8:4:')));
 
     let savedDraftPayload;
     draftController.api = async (path, options = {}) => {
@@ -210,7 +212,7 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
     };
     process.env.CHORLEY_APPROVAL_USER_IDS = '';
     const interaction = {
-        customId: 'chorley:preview:8:4:approve',
+        customId: 'chorley:local:preview:8:4:approve',
         channelId: 'dev-channel',
         user: { id: 'reviewer' },
         deferred: false,
@@ -225,9 +227,33 @@ process.env.LEAGUE_CHANNEL = 'dev-channel';
     await interactionController.handleInteraction(interaction);
     assert.equal(decisionPayload.revision, '4');
 
+    let foreignApiCalled = false;
+    interactionController.api = async () => { foreignApiCalled = true; };
+    await interactionController.handleInteraction({
+        ...interaction,
+        customId: 'chorley:prod:preview:8:4:approve',
+    });
+    assert.equal(foreignApiCalled, false);
+
+    let buttonsCleared = false;
+    draftBot.botClient.channels.fetch = async (channelId) => ({
+        id: channelId,
+        messages: {
+            fetch: async () => ({ edit: async ({ components }) => { buttonsCleared = components.length === 0; } }),
+        },
+    });
+    interactionController.api = async () => ({
+        race_night: {
+            id: 8,
+            preview: { status: 'sent', approval_message_id: 'approval-message-1' },
+        },
+    });
+    await interactionController.syncRaceNightApproval(8, 'preview');
+    assert.equal(buttonsCleared, true);
+
     let failureResponse = null;
     const failedInteraction = {
-        customId: 'chorley:preview:8:4:approve',
+        customId: 'chorley:local:preview:8:4:approve',
         channelId: 'dev-channel',
         user: { id: 'reviewer' },
         deferred: false,

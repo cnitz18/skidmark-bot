@@ -116,6 +116,9 @@ module.exports = (() => {
                 _.get(this).app.post('/editorial/race-night/:raceNightId', (req, res) => {
                     this.handleEditorialGenerate(req, res, this);
                 })
+                _.get(this).app.post('/editorial/race-night/:raceNightId/sync', (req, res) => {
+                    this.handleEditorialSync(req, res, this);
+                })
                   
                 _.get(this).app.post('/generalrotation', (req,res) => {
                     _.get(this).bot.chat.send("General message");
@@ -237,6 +240,23 @@ module.exports = (() => {
                 console.error('Model test failed:', err);
                 _.get(ctx).lastError = { message: err.message, timestamp: new Date().toISOString() };
                 res.json({ success: false, error: err.message });
+            }
+        }
+
+        async handleEditorialSync(request, response, ctx) {
+            const kind = String(request.query.kind || request.body?.kind || 'preview');
+            if (!['preview', 'recap'].includes(kind)) {
+                return response.status(400).json({ error: 'kind must be preview or recap' });
+            }
+            try {
+                const raceNight = await _.get(ctx).bot.syncEditorialRaceNight(request.params.raceNightId, kind);
+                return response.json({ success: true, race_night: raceNight });
+            } catch (err) {
+                errorChorley('api', 'editorial sync failed', err, {
+                    raceNightId: request.params.raceNightId,
+                    kind,
+                });
+                return response.status(500).json({ error: err.message });
             }
         }
 

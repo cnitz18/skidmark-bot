@@ -87,6 +87,12 @@ module.exports = (() => {
             return editorial.generateRaceNightNow(raceNightId, kind, options);
         }
 
+        async syncEditorialRaceNight(raceNightId, kind) {
+            const editorial = _.get(this).editorial;
+            if (!editorial) throw new Error('Chorley editorial worker is not ready');
+            return editorial.syncRaceNightApproval(raceNightId, kind);
+        }
+
         init(){
             if(!_.get(this).isInit){
                 _.get(this).botClient.on('clientReady', () => {
