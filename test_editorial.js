@@ -5,8 +5,10 @@ const SkidmarkBot = require('./src/classes/SkidmarkBot');
 class FakeBot {
     constructor(text) {
         this.generatedPrompt = '';
-        this.botClient = {};
+        this.botClient = { channels: { fetch: async () => null } };
         this.responseText = text;
+        this.leagueChat = null;
+        this.generalChat = null;
     }
 
     async sendEditorialMessage(prompt) {
@@ -114,12 +116,145 @@ class FakeBot {
         'First sentence lands. Second sentence carries the point. Third sentence turns the knife. Fourth sentence sets the night up. Fifth sentence closes it.'
     );
     assert.equal(dense.split('\n\n').length, 3);
+    const lapParagraphs = controller.formatEditorialParagraphs(
+        'Adam set a 1:23.456 while the 0.250 gap kept shrinking. Ben still finished behind him.'
+    );
+    assert.equal(lapParagraphs, 'Adam set a 1:23.456 while the 0.250 gap kept shrinking. Ben still finished behind him.');
 
     const chunks = controller.splitDiscordMessage('word '.repeat(900));
     assert.ok(chunks.length > 1);
     assert.ok(chunks.every((chunk) => chunk.length <= 1900));
 
+    const draftBot = new FakeBot('');
+    let approvalPayload;
+    draftBot.botClient.channels.fetch = async (channelId) => ({
+        id: channelId,
+        send: async (payload) => {
+            approvalPayload = payload;
+            return { id: 'message-1' };
+        },
+    });
+    const draftController = new EditorialController(draftBot);
+    draftController.api = async () => ({});
+    const originalEnv = {
+        NODE_ENV: process.env.NODE_ENV,
+        ALLOWED_DEV_CHANNELS: process.env.ALLOWED_DEV_CHANNELS,
+        CHORLEY_APPROVAL_CHANNEL: process.env.CHORLEY_APPROVAL_CHANNEL,
+        DEV_GENERAL_CHANNEL: process.env.DEV_GENERAL_CHANNEL,
+        CHORLEY_APPROVAL_USER_IDS: process.env.CHORLEY_APPROVAL_USER_IDS,
+        LEAGUE_CHANNEL: process.env.LEAGUE_CHANNEL,
+    };
+    process.env.NODE_ENV = 'local';
+    process.env.ALLOWED_DEV_CHANNELS = 'dev-channel';
+process.env.LEAGUE_CHANNEL = 'dev-channel';
+    process.env.CHORLEY_APPROVAL_CHANNEL = 'production-channel';
+    await assert.rejects(
+        () => draftController.postApprovalMessage({
+            id: 8,
+            league: { name: 'Test League' },
+            event_date: '2026-12-29',
+            preview: { body: 'Draft', revision: 4 },
+        }, 'preview'),
+        /not in ALLOWED_DEV_CHANNELS/
+    );
+    process.env.CHORLEY_APPROVAL_CHANNEL = 'dev-channel';
+    await draftController.postApprovalMessage({
+        id: 8,
+        league: { name: 'Test League' },
+        event_date: '2026-12-29',
+        preview: { body: 'Draft', revision: 4 },
+    }, 'preview');
+    const buttonIds = approvalPayload.components[0].toJSON().components.map((component) => component.custom_id);
+    assert.ok(buttonIds.every((customId) => customId.includes(':8:4:')));
+
+    let savedDraftPayload;
+    draftController.api = async (path, options = {}) => {
+        if (path.endsWith('/claim/')) return {
+            generation_token: 'generation-token-1',
+            race_night: { id: 8, rounds: [] },
+        };
+        if (path.endsWith('/draft/')) {
+            savedDraftPayload = JSON.parse(options.body);
+            return { race_night: { id: 8, preview: { body: 'Draft', revision: 5 } } };
+        }
+        throw new Error(`Unexpected API call: ${path}`);
+    };
+    draftController.generateDraft = async () => ({ body: 'Draft', story_focus: 'Focus' });
+    draftController.postApprovalMessage = async () => {};
+    await draftController.generateAndRequestApproval({ id: 8 }, 'preview');
+    assert.equal(savedDraftPayload.generation_token, 'generation-token-1');
+
+    const devDeliveryMessages = [];
+    draftBot.leagueChat = { id: 'dev-channel' };
+    draftBot.generalChat = { id: 'production-channel', send: async () => assert.fail('general channel selected') };
+    draftBot.botClient.channels.fetch = async (channelId) => ({
+        id: channelId,
+        send: async (content) => {
+            devDeliveryMessages.push(content);
+            return { id: `sent-${devDeliveryMessages.length}` };
+        },
+    });
+    draftController.api = async (path) => {
+        if (path.endsWith('/delivery-claim/')) return { claimed: true };
+        if (path.endsWith('/sent/')) return {};
+        throw new Error(`Unexpected API call: ${path}`);
+    };
+    await draftController.deliverApproved({ id: 8, preview: { body: 'Approved draft' } }, 'preview');
+    assert.deepEqual(devDeliveryMessages, ['Approved draft']);
+
+    let decisionPayload;
+    const interactionController = new EditorialController(draftBot);
+    interactionController.api = async (path, options) => {
+        decisionPayload = JSON.parse(options.body);
+        return { race_night: { preview: { status: 'sent' } } };
+    };
+    process.env.CHORLEY_APPROVAL_USER_IDS = '';
+    const interaction = {
+        customId: 'chorley:preview:8:4:approve',
+        channelId: 'dev-channel',
+        user: { id: 'reviewer' },
+        deferred: false,
+        replied: false,
+        message: { edit: async () => {} },
+        isModalSubmit: () => false,
+        isButton: () => true,
+        deferUpdate: async function () { this.deferred = true; },
+        followUp: async () => {},
+        reply: async function () { this.replied = true; },
+    };
+    await interactionController.handleInteraction(interaction);
+    assert.equal(decisionPayload.revision, '4');
+
+    let failureResponse = null;
+    const failedInteraction = {
+        customId: 'chorley:preview:8:4:approve',
+        channelId: 'dev-channel',
+        user: { id: 'reviewer' },
+        deferred: false,
+        replied: false,
+        message: { edit: async () => {} },
+        isModalSubmit: () => false,
+        isButton: () => true,
+        deferUpdate: async function () { this.deferred = true; },
+        followUp: async (message) => { failureResponse = message; },
+        reply: async (message) => { failureResponse = message; },
+    };
+    interactionController.api = async () => { throw new Error('revision conflict'); };
+    await interactionController.handleInteraction(failedInteraction);
+    assert.match(failureResponse.content, /revision conflict/);
+    assert.equal(failureResponse.ephemeral, true);
+
     process.env.SKIDMARK_API = 'https://example.test';
+    process.env.BOT_SERVER_TOKEN = 'token';
+    const originalFetch = global.fetch;
+    global.fetch = async () => { throw new Error('identity service unavailable'); };
+    assert.equal(await SkidmarkBot.prototype.resolveDiscordIdentity.call({}, 'discord-1', 'Casey'), null);
+    global.fetch = originalFetch;
+    Object.entries(originalEnv).forEach(([key, value]) => {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    });
+
     global.fetch = async () => ({
         ok: true,
         json: async () => ({ id: 99, game: 'AMS2', stages: [] }),

@@ -176,9 +176,10 @@ module.exports = (() => {
 
         async sendEditorialMessage(prompt) {
             const priv = _.get(this);
+            const startingModelIndex = priv.currentModelIndex;
             let lastError;
             for (let offset = 0; offset < priv.modelList.length; offset++) {
-                const modelIndex = (priv.currentModelIndex + offset) % priv.modelList.length;
+                const modelIndex = (startingModelIndex + offset) % priv.modelList.length;
                 const model = priv.modelList[modelIndex];
                 const startedAt = Date.now();
                 logChorley('gemini', 'editorial request', { model, promptBytes: Buffer.byteLength(prompt, 'utf8') });
@@ -309,21 +310,29 @@ module.exports = (() => {
 
         async resolveDiscordIdentity(discordId, username) {
             if (!process.env.SKIDMARK_API || !process.env.BOT_SERVER_TOKEN) return null;
-            const params = new URLSearchParams({
-                source: 'DISCORD',
-                external_id: discordId || '',
-                alias: username || '',
-            });
-            const response = await fetchLogged('identity', `${process.env.SKIDMARK_API}/api/chorley/drivers/resolve/?${params}`, {
-                headers: { 'X-API-Key': process.env.BOT_SERVER_TOKEN },
-            });
-            if (!response.ok) return null;
-            const identity = (await response.json()).driver;
-            logChorley('identity', 'Discord user resolved', {
-                discordId,
-                canonicalName: identity?.canonical_name || null,
-            });
-            return identity;
+            try {
+                const params = new URLSearchParams({
+                    source: 'DISCORD',
+                    external_id: discordId || '',
+                    alias: username || '',
+                });
+                const response = await fetchLogged('identity', `${process.env.SKIDMARK_API}/api/chorley/drivers/resolve/?${params}`, {
+                    headers: { 'X-API-Key': process.env.BOT_SERVER_TOKEN },
+                });
+                if (!response.ok) return null;
+                const identity = (await response.json()).driver;
+                logChorley('identity', 'Discord user resolved', {
+                    discordId,
+                    canonicalName: identity?.canonical_name || null,
+                });
+                return identity;
+            } catch (error) {
+                errorChorley('identity', 'Discord identity lookup failed; continuing as unknown', error, {
+                    discordId,
+                    username,
+                });
+                return null;
+            }
         }
 
         async geminiGeneralChat(username, usermsg, channelId, userId = null, _attempt = 0) {
